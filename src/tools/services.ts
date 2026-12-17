@@ -4,6 +4,8 @@ import type { RedactMode } from "../config.js";
 import { SwarmpitClient } from "../client.js";
 import { sanitizeService, sanitizeServices } from "../sanitize.js";
 import { filterLogs } from "../timeseries.js";
+import type { SwarmpitService } from "../types.js";
+import { splitImage, stackFileImage, storedStackFile } from "../stack-image.js";
 import {
   toolResult,
   toolError,
@@ -20,11 +22,17 @@ export function registerServiceTools(
 ): void {
   server.tool(
     "list_services",
-    "List all Docker Swarm services",
-    {},
-    async () => {
+    "List Docker Swarm services as a summary (id, name, stack, image, digest, mode, replicas, state, tasks). Filter by stack/name/image; pass full=true for complete specs, which are large — prefer get_service for one.",
+    {
+      full: z.boolean().optional().describe("Return complete (sanitized) service specs instead of the summary"),
+      stack: z.string().optional().describe("Only services in this stack (exact name)"),
+      name: z.string().optional().describe("Only services whose name contains this (case-insensitive)"),
+      image: z.string().optional().describe("Only services whose image contains this (case-insensitive)"),
+    },
+    async ({ full, stack, name, image }) => {
       try {
-        const services = await client.listServices();
+        const services = filterServices(await client.listServices(), { stack, name, image });
+        if (!full) return toolResult(services.map(summarizeService));
         return toolResult(redact === "none" ? services : sanitizeServices(services, redact === "all"));
       } catch (e) {
         return toolError(e);
@@ -133,15 +141,17 @@ export function registerServiceTools(
 
   server.tool(
     "redeploy_service",
-    "Redeploy a Docker Swarm service, optionally with a new image tag",
+    "Redeploy a Docker Swarm service, optionally with a new image tag. For a service in a stack with a stored stack file, a new tag only moves the service — the stack file keeps the old image and the next redeploy_stack/update_stack rolls it back. Use set_stack_image to move both.",
     {
       id: z.string().describe("Service ID or name"),
       tag: z.string().optional().describe("Optional new image tag to deploy"),
     },
     async ({ id, tag }) => {
       try {
+        const before = tag ? await client.getService(id).catch(() => undefined) : undefined;
         await client.redeployService(id, tag);
-        return toolResult({ redeployed: true, id, tag: tag ?? "current" });
+        const warning = before?.stack && tag ? await staleStackFileWarning(client, before, tag) : undefined;
+        return toolResult({ redeployed: true, id, tag: tag ?? "current", ...(warning ? { warning } : {}) });
       } catch (e) {
         return toolError(e);
       }
@@ -325,4 +335,54 @@ export function registerServiceTools(
       }
     }
   );
+}
+
+function filterServices(
+  services: SwarmpitService[],
+  { stack, name, image }: { stack?: string; name?: string; image?: string }
+): SwarmpitService[] {
+  const contains = (value: string | undefined, needle: string) =>
+    (value ?? "").toLowerCase().includes(needle.toLowerCase());
+  return services.filter(
+    (s) =>
+      (stack === undefined || s.stack === stack) &&
+      (name === undefined || contains(s.serviceName, name)) &&
+      (image === undefined || contains(s.repository?.image ?? s.repository?.name, image))
+  );
+}
+
+function summarizeService(s: SwarmpitService): Record<string, unknown> {
+  const summary: Record<string, unknown> = {
+    id: s.id,
+    serviceName: s.serviceName,
+    stack: s.stack,
+    image: s.repository?.image,
+    imageDigest: s.repository?.imageDigest,
+    mode: s.mode,
+    replicas: s.replicas,
+    state: s.state,
+    tasks: s.status?.tasks,
+  };
+  return Object.fromEntries(Object.entries(summary).filter(([, v]) => v !== undefined && v !== null));
+}
+
+async function staleStackFileWarning(
+  client: SwarmpitClient,
+  service: SwarmpitService,
+  tag: string
+): Promise<string | undefined> {
+  try {
+    const compose = await storedStackFile((name) => client.getStackFile(name), service.stack);
+    if (!compose) return undefined;
+    const pinned = stackFileImage(compose, service.stack, service.serviceName);
+    if (!pinned || (splitImage(pinned.image).tag || "latest") === tag) return undefined;
+    return (
+      `Stack file of "${service.stack}" still pins ${pinned.key} to ${pinned.image}; the next redeploy_stack or update_stack ` +
+      `will roll it back. Run set_stack_image(stack: "${service.stack}", service: "${pinned.key}", tag: "${tag}") to sync it.`
+    );
+  } catch (e) {
+    return `Redeployed, but could not check whether the stack file of "${service.stack}" still pins the old image: ${
+      e instanceof Error ? e.message : String(e)
+    }`;
+  }
 }

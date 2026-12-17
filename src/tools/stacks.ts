@@ -10,6 +10,7 @@ import {
 } from "../sanitize.js";
 import { toolResult, toolError, resolveData } from "./helpers.js";
 import { diffCompose } from "../compose-diff.js";
+import { patchServiceImage, stackDrift, storedStackFile } from "../stack-image.js";
 
 export function registerStackTools(
   server: McpServer,
@@ -140,6 +141,64 @@ export function registerStackTools(
         await client.updateStack(name, resolved, comment);
 
         return toolResult({ updated: true, name, ...staleWarning });
+      } catch (e) {
+        return toolError(e);
+      }
+    }
+  );
+
+  server.tool(
+    "set_stack_image",
+    "Move one stack service to a new image tag by editing that service's image: in the stored stack file and deploying it, so the service and the stack file stay in step (redeploy_service with a tag leaves the file behind). Refuses if other parts of the stack have drifted from the file (they would be rolled back) unless force=true. Use dry_run first.",
+    {
+      stack: z.string().describe("Stack name"),
+      service: z.string().describe("Service name as in the compose file (e.g. 'api') or the full swarm name ('mystack_api')"),
+      tag: z.string().describe("New image tag"),
+      dry_run: z.boolean().optional().describe("Report what would change without writing anything"),
+      force: z
+        .boolean()
+        .optional()
+        .describe("Deploy even if other services have drifted from the stack file; they will be rolled back to it"),
+      comment: z
+        .string()
+        .optional()
+        .describe(
+          "Short one-line title for this change, recorded in the stack's compose history (e.g. 'bump api to 2.3.0, raise memory limit'). Write it as you would a commit subject."
+        ),
+    },
+    async ({ stack, service, tag, dry_run, force, comment }) => {
+      try {
+        const file = await storedStackFile((name) => client.getStackFile(name), stack);
+        if (!file) {
+          return toolError(`Stack "${stack}" has no stored stack file — redeploy_service alone is enough`);
+        }
+        const patch = patchServiceImage(file, stack, service, tag);
+        const live = await client.getStackServices(stack);
+        const drift = stackDrift(file, stack, live, patch.key);
+        const summary = { stack, service: patch.key, from: patch.from, to: patch.to };
+
+        if (dry_run) {
+          const current = await client.getStackCompose(stack);
+          return toolResult({
+            dryRun: true,
+            ...summary,
+            drift,
+            changes: diffCompose(current.compose, patch.compose, { redact }),
+          });
+        }
+        if (patch.compose === file) {
+          return toolResult({ updated: false, ...summary, reason: "stack file already pins this image" });
+        }
+        if (drift.length && !force) {
+          return toolError(
+            `Refusing to deploy: the stack file differs from the live stack beyond ${patch.key}'s image, and deploying it would roll these back:\n` +
+              drift.map((d) => `  ${d}`).join("\n") +
+              "\nReconcile with update_stack, or pass force=true to deploy anyway."
+          );
+        }
+
+        await client.updateStack(stack, patch.compose, comment ?? `set ${patch.key} image to ${tag}`);
+        return toolResult({ updated: true, ...summary, ...(drift.length ? { rolledBack: drift } : {}) });
       } catch (e) {
         return toolError(e);
       }

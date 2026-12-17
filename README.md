@@ -187,12 +187,12 @@ Add custom patterns via `SWARMPIT_REDACT_PATTERNS`:
 
 | Tool | Description |
 |------|-------------|
-| `list_services` | List all services |
+| `list_services` | Summary per service; filter by `stack` / `name` / `image`, `full: true` for complete specs |
 | `get_service` | Get service details |
 | `service_logs` | Get service logs |
 | `create_service` | Create a service |
 | `update_service` | Update a service |
-| `redeploy_service` | Redeploy (optionally with new tag) |
+| `redeploy_service` | Redeploy (optionally with new tag); warns if the stack file still pins the old image |
 | `rollback_service` | Rollback to previous version |
 | `stop_service` | Stop a service |
 | `scale_service` | Scale replicas |
@@ -211,6 +211,7 @@ Add custom patterns via `SWARMPIT_REDACT_PATTERNS`:
 | `get_stack` | Get stack services and compose file |
 | `create_stack` | Create from compose YAML |
 | `update_stack` | Update with new compose YAML |
+| `set_stack_image` | Move one service to a new tag in the stored stack file and deploy it (`dry_run`, `force`) |
 | `redeploy_stack` | Redeploy all services |
 | `rollback_stack` | Rollback all services |
 | `deactivate_stack` | Stop all services in a stack |
@@ -525,12 +526,13 @@ If your Swarmpit serves `/api/stacks/{name}/history`, `get_stack_history` lists 
 
 Pass `index` for one revision's compose (sanitized like every other compose path), or `index` + `diff: true` to get the semantic diff between that revision and the live stack.
 
-Every stack write — `create_stack`, `update_stack`, `redeploy_stack`, `rollback_stack` — takes an optional `comment`: a one-line title for the change, written like a commit subject. It is recorded in the history and shown in Swarmpit's UI, which has no field for it, so an agent making the change is the one best placed to explain it. Older Swarmpit versions ignore the parameter.
+Every stack write — `create_stack`, `update_stack`, `set_stack_image`, `redeploy_stack`, `rollback_stack` — takes an optional `comment`: a one-line title for the change, written like a commit subject. It is recorded in the history and shown in Swarmpit's UI, which has no field for it, so an agent making the change is the one best placed to explain it. Older Swarmpit versions ignore the parameter.
 
 ### Large payloads
 
-Two tool families return far more than fits comfortably in context, so both reduce server-side:
+Several tools return far more than fits comfortably in context, so they reduce server-side:
 
+- **`list_services`** returns one summary line per service (id, name, stack, image, digest, mode, replicas, state, tasks) instead of full specs — a 150-service swarm drops from ~580k chars to ~65k. Filter with `stack` (exact), `name` / `image` (case-insensitive substring); `full: true` brings back the sanitized specs.
 - **Timeseries** (`get_nodes_timeseries`, `get_services_*_timeseries`, `get_task_timeseries`) accept `points` (bucket count, default 12), `agg` (`avg`/`max`/`min`), `match` (filter series by name) and `stats_only`. Summary statistics are computed from the *full* series before downsampling, so `stats.max` is the real peak, not the peak of an average. A 30-service / 720-sample payload comes back over 10× smaller by default.
 - **`service_logs`** accepts `grep` (substring, or `/regex/flags`) and `tail`, applied before the result is returned. The reply reports `total`, `returned` and what was `dropped`, so a filtered view never looks like the whole log.
 

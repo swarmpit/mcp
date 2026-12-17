@@ -212,6 +212,7 @@ describe("multi-server tool schemas", () => {
     assert.equal(supportsFanOut("create_user"), false);
     assert.equal(supportsFanOut("pin_node_to_dashboard"), false);
     assert.equal(supportsFanOut("rollback_stack"), false);
+    assert.equal(supportsFanOut("set_stack_image"), false);
   });
 
   it("adds nothing at all for a single server", () => {
@@ -220,7 +221,7 @@ describe("multi-server tool schemas", () => {
     registerServiceTools(multi.server as never, multi.client, "all");
 
     assert.equal(real.schemas.get_service.server, undefined);
-    assert.deepEqual(Object.keys(real.schemas.list_services), []);
+    assert.deepEqual(Object.keys(real.schemas.list_services), ["full", "stack", "name", "image"]);
   });
 
   it("says the param is required when no default is configured", () => {

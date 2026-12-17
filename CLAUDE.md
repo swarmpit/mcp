@@ -101,6 +101,14 @@ Three layers keep user secrets out of the conversation:
    - `update_service` / `update_stack` compute the full payload (restoration, `$env:`, null normalisation) and report the delta without writing.
    - Services report var *names* by bucket (added/changed/removed). Stacks use the semantic diff, which emits an env value only when the redact mode would have shown it anyway (`none`, or `sensitive` + non-matching name) and otherwise emits the bare name. If you extend a preview, keep that property — it is the one place where a "safe" read-only operation could hand back everything redaction hid.
 
+## Stack file vs. service image
+
+`redeploy_service(id, tag)` moves only the service; Swarmpit leaves the stored stack file on the old image, so the next `redeploy_stack` / `update_stack` silently rolls it back. `redeploy_service` reports that as a `warning`. `set_stack_image` (`stack-image.ts`) is the fix: it splices the new tag into that one `image:` scalar of the raw stored file (every other byte unchanged; aliases, `${}` interpolation and block scalars are refused) and pushes it with `updateStack`.
+
+It deliberately isn't done implicitly inside `redeploy_service`: a stack edit runs `docker stack deploy` on the whole file, which also reverts any other drift — `scale_service` replicas, other services redeployed by tag. `stackDrift` checks replicas and other services' images against live state and refuses unless `force`. Env drift (`update_service_env`) is not checked; `dry_run`'s semantic diff shows it by name. The raw file is never returned.
+
+Missing stack files come back as **400 `Stackfile not found`**, not 404 — `storedStackFile` treats both as "no file".
+
 ## Semantic compose diff
 
 `compose-diff.ts` parses both documents (the `yaml` package — the only runtime dep beyond the MCP SDK and zod) and compares them structurally: services added/removed/changed, per-service field deltas, list membership for arrays, env normalised across the `KEY: value` and `- KEY=value` forms.
